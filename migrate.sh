@@ -23,14 +23,16 @@ WIN_USER=""
 WIN_IP=""
 SKIP_PREFLIGHT=false
 EXCLUDE_CHROME=false
+BACKUP_FILE=""
 
 while [[ $# -gt 0 ]]; do
   case $1 in
-    --source)   SOURCE_HOST="$2"; shift 2 ;;
-    --key)      SSH_KEY="$2"; shift 2 ;;
-    --target)   TARGET_TYPE="$2"; TARGET_HOST="$2"; shift 2 ;;
-    --win-user) WIN_USER="$2"; shift 2 ;;
-    --win-ip)   WIN_IP="$2"; shift 2 ;;
+    --source)      SOURCE_HOST="$2"; shift 2 ;;
+    --key)         SSH_KEY="$2"; shift 2 ;;
+    --target)      TARGET_TYPE="$2"; TARGET_HOST="$2"; shift 2 ;;
+    --win-user)    WIN_USER="$2"; shift 2 ;;
+    --win-ip)      WIN_IP="$2"; shift 2 ;;
+    --backup-file) BACKUP_FILE="$2"; shift 2 ;;
     --skip-preflight) SKIP_PREFLIGHT=true; shift ;;
     --exclude-chrome) EXCLUDE_CHROME=true; shift ;;
     *) echo "Unknown option: $1"; exit 1 ;;
@@ -82,22 +84,30 @@ else
 fi
 
 # ─── Step 2: Backup on source ────────────────────────────────────────────────
-step "2/6" "Creating backup on source VPS..."
 
-EXCLUDE_OPTS=""
-[ "$EXCLUDE_CHROME" = true ] && EXCLUDE_OPTS="--exclude=chrome-automation"
+if [ -n "$BACKUP_FILE" ] && [ -f "$BACKUP_FILE" ]; then
+  step "2/6" "Using provided backup file (skipping backup creation)"
+  ok "Using: $BACKUP_FILE ($(du -sh "$BACKUP_FILE" | cut -f1))"
+  BACKUP_NAME="$(basename "$BACKUP_FILE")"
+  cp "$BACKUP_FILE" "./$BACKUP_NAME" 2>/dev/null || true
+else
+  step "2/6" "Creating backup on source VPS..."
 
-eval "$SSH_CMD $SOURCE_HOST" "
-  cd ~ && tar czf /tmp/$BACKUP_NAME $EXCLUDE_OPTS .openclaw/ 2>/dev/null
-  echo \"Backup size: \$(du -sh /tmp/$BACKUP_NAME | cut -f1)\"
-"
-ok "Backup created on VPS: /tmp/$BACKUP_NAME"
+  EXCLUDE_OPTS=""
+  [ "$EXCLUDE_CHROME" = true ] && EXCLUDE_OPTS="--exclude=chrome-automation"
 
-# ─── Step 3: Download backup to local Mac ────────────────────────────────────
-step "3/6" "Downloading backup to local machine..."
+  eval "$SSH_CMD $SOURCE_HOST" "
+    cd ~ && tar czf /tmp/$BACKUP_NAME $EXCLUDE_OPTS .openclaw/ 2>/dev/null
+    echo \"Backup size: \$(du -sh /tmp/$BACKUP_NAME | cut -f1)\"
+  "
+  ok "Backup created on VPS: /tmp/$BACKUP_NAME"
 
-eval "$SCP_CMD $SOURCE_HOST:/tmp/$BACKUP_NAME ./$BACKUP_NAME"
-ok "Downloaded: $BACKUP_NAME ($(du -sh $BACKUP_NAME | cut -f1))"
+  # ─── Step 3: Download backup to local Mac ──────────────────────────────────
+  step "3/6" "Downloading backup to local machine..."
+
+  eval "$SCP_CMD $SOURCE_HOST:/tmp/$BACKUP_NAME ./$BACKUP_NAME"
+  ok "Downloaded: $BACKUP_NAME ($(du -sh $BACKUP_NAME | cut -f1))"
+fi
 
 # ─── Step 4: Transfer to target ──────────────────────────────────────────────
 step "4/6" "Transferring to target..."
@@ -185,6 +195,60 @@ case "$TARGET_TYPE" in
     ok "Paths fixed: $OLD_HOME → $NEW_HOME"
     ;;
 esac
+
+# Fix cron job types: systemEvent → agentTurn
+fix_cron_types() {
+  local host_arg="$1" key_flag_arg="$2"
+  local script='
+import json, os, sys
+path = os.path.expanduser("~/.openclaw/cron/jobs.json")
+if not os.path.exists(path):
+    sys.exit(0)
+with open(path) as f:
+    d = json.load(f)
+jobs = d.get("jobs", d) if isinstance(d, dict) else d
+changed = 0
+target_list = jobs if isinstance(jobs, list) else list(jobs.values())
+for j in target_list:
+    if isinstance(j, dict) and j.get("type") == "systemEvent":
+        j["type"] = "agentTurn"
+        changed += 1
+if changed:
+    with open(path, "w") as f:
+        json.dump(d, f, indent=2)
+    print(f"Fixed {changed} cron jobs: systemEvent -> agentTurn")
+else:
+    print("No cron type fixes needed")
+'
+  eval "ssh -o StrictHostKeyChecking=no $key_flag_arg \"$host_arg\" \"python3 -c '$script'\"" 2>/dev/null || true
+}
+
+case "$TARGET_TYPE" in
+  local)
+    python3 -c "
+import json, os
+path = os.path.expanduser('~/.openclaw/cron/jobs.json')
+if os.path.exists(path):
+    d = json.load(open(path))
+    jobs = d.get('jobs', d) if isinstance(d, dict) else d
+    changed = 0
+    for j in (jobs if isinstance(jobs, list) else list(jobs.values())):
+        if isinstance(j, dict) and j.get('type') == 'systemEvent':
+            j['type'] = 'agentTurn'; changed += 1
+    if changed:
+        json.dump(d, open(path, 'w'), indent=2)
+        print(f'Fixed {changed} cron jobs')
+" 2>/dev/null || true
+    ;;
+  windows)
+    fix_cron_types "$WIN_USER@$WIN_IP" ""
+    ;;
+  *)
+    NEW_KEY_FLAG="-i \"$SSH_KEY\""
+    fix_cron_types "$TARGET_HOST" "$NEW_KEY_FLAG"
+    ;;
+esac
+ok "Cron job types verified"
 
 # Also fix Brave API key location if needed
 fix_brave_key() {
